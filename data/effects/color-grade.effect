@@ -1,0 +1,316 @@
+// GPL-3.0. Adapted from the frozen local Veyra shader; see THIRD_PARTY_NOTICES.md.
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d colorCurve;
+uniform texture2d colorHue;
+uniform texture2d colorLum;
+uniform texture2d colorLut;
+uniform texture2d low_image;
+uniform float4 row0;
+uniform float4 row1;
+uniform float4 row2;
+uniform float4 controls;
+uniform float4 flags;
+uniform float lut_size;
+uniform float2 source_size;
+uniform float2 low_size;
+uniform float block_size;
+uniform float2 blur_step;
+uniform float texture_amount;
+uniform float clarity_amount;
+uniform float dehaze_amount;
+uniform float ring_radius;
+sampler_state pointSampler { Filter=Point; AddressU=Clamp; AddressV=Clamp; };
+struct VertData { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+VertData VSDefault(VertData v) { v.pos=mul(float4(v.pos.xyz,1.0),ViewProj); return v; }
+float4 LutAt(float3 p) { return colorLut.Sample(pointSampler,float2((p.x+p.z*lut_size+0.5)/(lut_size*lut_size),(p.y+0.5)/lut_size)); }
+struct ColorGradeParams
+{
+    float4 row0;      // linear 3x3, row 0 (xyz used)
+    float4 row1;
+    float4 row2;
+    float4 controls;  // x=exposure(EV) y=saturation z=vibrance w=lutStrength
+    float4 flags;     // x=enabled (0/1) y=lutInputSpace
+};
+
+#define kColorCurveEntries 1024
+#define kColorHueEntries 256
+#define kColorLumEntries 256
+#define kColorMidGrey 0.18
+#define kColorLogStops 10.0
+
+// "linear" is an interpolation modifier in HLSL, so value parameters are named
+// lin throughout this include.
+float3 ColorGradeEncodeLog(float3 lin)
+{
+    return log2(max(lin, 1e-5) / kColorMidGrey) / kColorLogStops + 0.5;
+}
+float3 ColorGradeDecodeLog(float3 encoded)
+{
+    return kColorMidGrey * exp2((encoded - 0.5) * kColorLogStops);
+}
+// Bilinear table reads: the compute passes carry no sampler in their root
+// signature, and a table lookup is exactly what is needed here.
+float4 ColorGradeCurve(float t)
+{
+ float x=saturate(t)*1023.0;
+ float i0=floor(x), i1=min(i0+1.0,1023.0);
+ return lerp(colorCurve.Sample(pointSampler,float2((i0+0.5)/1024.0,0.5)),
+             colorCurve.Sample(pointSampler,float2((i1+0.5)/1024.0,0.5)),x-i0);
+}
+float4 ColorGradeHue(float t)
+{
+ float x=saturate(t)*255.0;
+ float i0=floor(x), i1=min(i0+1.0,255.0);
+ return lerp(colorHue.Sample(pointSampler,float2((i0+0.5)/256.0,0.5)),
+             colorHue.Sample(pointSampler,float2((i1+0.5)/256.0,0.5)),x-i0);
+}
+float4 ColorGradeLum(float t)
+{
+ float x=saturate(t)*255.0;
+ float i0=floor(x), i1=min(i0+1.0,255.0);
+ return lerp(colorLum.Sample(pointSampler,float2((i0+0.5)/256.0,0.5)),
+             colorLum.Sample(pointSampler,float2((i1+0.5)/256.0,0.5)),x-i0);
+}
+float3 ColorGradeSrgbEncode(float3 lin)
+{
+    float3 low = lin * 12.92;
+    float3 high = 1.055 * pow(max(lin, 1e-6), float3(1.0 / 2.4,1.0 / 2.4,1.0 / 2.4)) - 0.055;
+    return float3(lin.r<=0.0031308?low.r:high.r,lin.g<=0.0031308?low.g:high.g,lin.b<=0.0031308?low.b:high.b);
+}
+float3 ColorGradeSrgbDecode(float3 signal)
+{
+    float3 low = signal / 12.92;
+    float3 high = pow(max((signal + 0.055) / 1.055, 0.0), float3(2.4,2.4,2.4));
+    return float3(signal.r<=0.04045?low.r:high.r,signal.g<=0.04045?low.g:high.g,signal.b<=0.04045?low.b:high.b);
+}
+float3 ColorGradePqEncode(float3 lin)
+{
+    float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0;
+    float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
+    float3 p = pow(max(lin, 0.0), float3(m1,m1,m1));
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), float3(m2,m2,m2));
+}
+float3 ColorGradePqDecode(float3 signal)
+{
+    float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0;
+    float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
+    float3 p = pow(max(signal, 0.0), float3(1.0 / m2,1.0 / m2,1.0 / m2));
+    return pow(max(p - c1, 0.0) / max(c2 - c3 * p, 1e-6), float3(1.0 / m1,1.0 / m1,1.0 / m1));
+}
+float3 RgbToHsv(float3 c)
+{
+    float maxc = max(c.r, max(c.g, c.b));
+    float minc = min(c.r, min(c.g, c.b));
+    float delta = maxc - minc;
+    float hue = 0.0;
+    if (delta > 1e-6)
+    {
+        if (maxc == c.r) hue = 60.0 * fmod((c.g - c.b) / delta + 6.0, 6.0);
+        else if (maxc == c.g) hue = 60.0 * ((c.b - c.r) / delta + 2.0);
+        else hue = 60.0 * ((c.r - c.g) / delta + 4.0);
+    }
+    return float3(hue, delta / max(maxc, 1e-5), maxc);
+}
+float3 HsvToRgb(float3 hsv)
+{
+    float h = frac(hsv.x / 360.0) * 6.0;
+    float c = hsv.z * hsv.y;
+    float x = c * (1.0 - abs(fmod(h, 2.0) - 1.0));
+    float m = hsv.z - c;
+    float3 rgb;
+    if (h < 1.0) rgb = float3(c, x, 0);
+    else if (h < 2.0) rgb = float3(x, c, 0);
+    else if (h < 3.0) rgb = float3(0, c, x);
+    else if (h < 4.0) rgb = float3(0, x, c);
+    else if (h < 5.0) rgb = float3(x, 0, c);
+    else rgb = float3(c, 0, x);
+    return rgb + m;
+}
+float ColorGradeLuma(float3 c)
+{
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+float3 ColorGradeLutSample(float3 uvw)
+{
+    float3 dims = float3(lut_size,lut_size,lut_size);
+    float3 coord = saturate(uvw) * float3(dims - 1.0);
+    // Clamp the base so the "+1" corners stay inside: at coord == dims-1 a
+    // naive floor would fetch index dims and read out of bounds.
+    float3 base = min(floor(coord), dims - 2.0);
+    float3 f = coord - float3(base);
+    float3 c000 = LutAt(base + float3(0,0,0)).rgb;
+    float3 c100 = LutAt(base + float3(1,0,0)).rgb;
+    float3 c010 = LutAt(base + float3(0,1,0)).rgb;
+    float3 c001 = LutAt(base + float3(0,0,1)).rgb;
+    float3 c110 = LutAt(base + float3(1,1,0)).rgb;
+    float3 c101 = LutAt(base + float3(1,0,1)).rgb;
+    float3 c011 = LutAt(base + float3(0,1,1)).rgb;
+    float3 c111 = LutAt(base + float3(1,1,1)).rgb;
+    // Six-case tetrahedral interpolation: four fetches per pixel, no trilinear
+    // diagonal banding on steep LUTs.
+    if (f.x >= f.y)
+    {
+        if (f.y >= f.z) return c000 + f.x * (c100 - c000) + f.y * (c110 - c100) + f.z * (c111 - c110);
+        if (f.x >= f.z) return c000 + f.x * (c100 - c000) + f.z * (c101 - c100) + f.y * (c111 - c101);
+        return c000 + f.z * (c001 - c000) + f.x * (c101 - c001) + f.y * (c111 - c101);
+    }
+    if (f.y >= f.z)
+    {
+        if (f.x >= f.z) return c000 + f.y * (c010 - c000) + f.x * (c110 - c010) + f.z * (c111 - c110);
+        return c000 + f.y * (c010 - c000) + f.z * (c011 - c010) + f.x * (c111 - c011);
+    }
+    return c000 + f.z * (c001 - c000) + f.y * (c011 - c001) + f.x * (c111 - c011);
+}
+// Single entry point: every ingest shader calls this right before writing its
+// linear RGB. Values outside the 10-stop table window pass through untouched so
+// HDR highlights are never clipped by a tone table.
+float3 ColorGradeApply(float3 lin, ColorGradeParams p)
+{
+    if (p.flags.x < 0.5) return lin;
+    
+    float exposure = p.controls.x, saturation = p.controls.y, vibrance = p.controls.z, lutStrength = p.controls.w;
+    int lutInputSpace = int(p.flags.y + 0.5);
+    float3 rgb = float3(dot(p.row0.xyz,lin),dot(p.row1.xyz,lin),dot(p.row2.xyz,lin)) * exp2(exposure);
+
+    // Tone response: per-channel table lookup in the log domain.
+    float3 encoded = ColorGradeEncodeLog(rgb);
+    float3 tableOut = float3(
+        ColorGradeCurve(encoded.r).r,
+        ColorGradeCurve(encoded.g).g,
+        ColorGradeCurve(encoded.b).b);
+    float3 graded = ColorGradeDecodeLog(saturate(tableOut));
+    rgb = float3((encoded.r<0.0||encoded.r>1.0)?rgb.r:graded.r,(encoded.g<0.0||encoded.g>1.0)?rgb.g:graded.g,(encoded.b<0.0||encoded.b>1.0)?rgb.b:graded.b);
+
+    // Hue mixer. The bands must be matched against the *display-referred* colour
+    // the user sees: skin sits at ~30 degrees (orange) in an encoded HSV, but
+    // linear-light HSV pulls skin towards red, which made the red band grab
+    // faces. Encode with a monotone gamma (no clipping, so HDR highlights are
+    // safe), mix there, decode back to the linear working image.
+    // scRGB contains legitimate negative components for wide-gamut HDR.
+    // A signed gamma round trip retains them even with neutral grading.
+    float3 mixEncoded = sign(rgb) * pow(abs(rgb), float3(1.0 / 2.2,1.0 / 2.2,1.0 / 2.2));
+    float3 hsv = RgbToHsv(mixEncoded);
+    float4 hueResponse = ColorGradeHue(hsv.x / 360.0);
+    if (p.flags.z > 0.5)
+    {
+        // Black & white mixer: the frame becomes monochrome and each colour band
+        // lightens or darkens its own grey by up to +/-100% (Lightroom's B&W
+        // mixer semantics). The per-band weight rides in hueResponse.a.
+        float luma = dot(mixEncoded, float3(0.2126, 0.7152, 0.0722));
+        float grey = max(0.0, luma * max(0.0, 1.0 + hueResponse.a * 0.01));
+        rgb = pow(float3(grey, grey, grey), float3(2.2,2.2,2.2));
+    }
+    else
+    {
+        float saturationLimit = max(1.0, hsv.y);
+        float3 mixed = HsvToRgb(float3(hsv.x + hueResponse.r, clamp(hsv.y * hueResponse.g, 0.0, saturationLimit), max(hsv.z * hueResponse.b, 0.0)));
+        rgb = sign(mixed) * pow(abs(mixed), float3(2.2,2.2,2.2));
+    }
+
+    // Luminance-zone grading + calibration shadow tint.
+    float tone = saturate(ColorGradeEncodeLog(rgb).y);
+    rgb *= ColorGradeLum(tone).rgb;
+
+    // Saturation and vibrance: vibrance scales with how unsaturated the pixel
+    // already is, so skin tones move less than primary colours.
+    float luma = ColorGradeLuma(rgb);
+    float maxc = max(rgb.r, max(rgb.g, rgb.b));
+    float minc = min(rgb.r, min(rgb.g, rgb.b));
+    float currentSat = saturate((maxc - minc) / max(maxc, 1e-5));
+    float scale = max(1.0 + saturation / 100.0 + vibrance / 100.0 * (1.0 - currentSat), 0.0);
+    rgb = lerp(float3(luma,luma,luma), rgb, scale);
+
+    // Optional .cube LUT in its declared input space (importer lands in T5).
+    if (lutStrength > 0.0)
+    {
+        float3 safe = max(rgb, 0.0);
+        float3 lutInput;
+        if (lutInputSpace == 1) lutInput = ColorGradeSrgbEncode(min(safe, 1.0));
+        else if (lutInputSpace == 2) lutInput = ColorGradePqEncode(safe);
+        else lutInput = saturate(ColorGradeEncodeLog(safe));
+        float3 lutOutput = ColorGradeLutSample(lutInput);
+        float3 decoded;
+        if (lutInputSpace == 1) decoded = ColorGradeSrgbDecode(lutOutput);
+        else if (lutInputSpace == 2) decoded = ColorGradePqDecode(lutOutput);
+        else decoded = ColorGradeDecodeLog(lutOutput);
+        rgb = lerp(rgb, decoded, saturate(lutStrength));
+    }
+    return rgb;
+}
+
+// Keep the fused ingress path bit-for-bit aligned with ColorGradePass for a
+// pure exposure grade. The independent pass uses the same fast path because
+// neutral log/HSV/LUT work can otherwise move HDR scRGB values by a visible
+// amount before the FP16 store.
+float3 ColorGradeApplyWithFlags(float3 lin, ColorGradeParams p)
+{
+    if (p.flags.w > 0.5) return lin * exp2(p.controls.x);
+    return ColorGradeApply(lin, p);
+}
+
+float4 PSGrade(VertData v) : TARGET {
+ float4 c=image.Sample(pointSampler,v.uv);
+ if(c.a<=0.0)return float4(0.0,0.0,0.0,c.a);
+ ColorGradeParams p;
+ p.row0=row0;p.row1=row1;p.row2=row2;p.controls=controls;p.flags=flags;
+ c.rgb=ColorGradeApplyWithFlags(c.rgb/c.a,p)*c.a;
+ return c;
+}
+float4 PSCopy(VertData v) : TARGET { return image.Sample(pointSampler,v.uv); }
+float4 SourceAt(float2 p) { return image.Sample(pointSampler,(clamp(p,float2(0.0,0.0),source_size-1.0)+0.5)/source_size); }
+float4 LowAt(float2 p) { return low_image.Sample(pointSampler,(clamp(p,float2(0.0,0.0),low_size-1.0)+0.5)/low_size); }
+float3 Straight(float4 c) { return c.a>0.0?c.rgb/c.a:float3(0.0,0.0,0.0); }
+float LogLuma(float3 c) { return log2(max(dot(max(c,0.0),float3(0.2126,0.7152,0.0722)),1e-4)); }
+float4 PSReduce(VertData v) : TARGET {
+ float2 origin=floor(v.uv*low_size)*block_size;
+ float step=max(1.0,floor(block_size/4.0));
+ float sumLog=0.0,minDark=1e9,count=0.0;
+ for(float y=floor(step/2.0);y<block_size;y+=step) {
+  for(float x=floor(step/2.0);x<block_size;x+=step) {
+   float3 c=max(Straight(SourceAt(origin+float2(x,y))),0.0);
+   sumLog+=LogLuma(c);minDark=min(minDark,min(c.r,min(c.g,c.b)));count+=1.0;
+  }
+ }
+ return float4(sumLog/count,minDark,0.0,1.0);
+}
+float BlurWeight(int i) { if(i==0)return 0.1974;if(i==1)return 0.1747;if(i==2)return 0.1210;if(i==3)return 0.0656;return 0.0278; }
+float4 PSBlur(VertData v) : TARGET {
+ float2 p=floor(v.uv*source_size);float4 sum=SourceAt(p)*0.1974;float total=0.1974;
+ for(int i=1;i<5;i++){float2 off=blur_step*float(i);float w=BlurWeight(i);sum+=(SourceAt(p+off)+SourceAt(p-off))*w;total+=2.0*w;}
+ return sum/total;
+}
+float4 DetailBase(float2 pixel) {
+ float2 g=(pixel+0.5)/block_size-0.5;float2 f=frac(g),p=floor(g);
+ return lerp(lerp(LowAt(p),LowAt(p+float2(1,0)),f.x),lerp(LowAt(p+float2(0,1)),LowAt(p+float2(1,1)),f.x),f.y);
+}
+float4 PSDetail(VertData v) : TARGET {
+ float2 p=floor(v.uv*source_size);float4 original=SourceAt(p);float3 c=Straight(original);float lum=LogLuma(c),delta=0.0;
+ if(texture_amount!=0.0){
+  float r=ring_radius;
+  float ring=LogLuma(Straight(SourceAt(p+float2(-r,0))))+LogLuma(Straight(SourceAt(p+float2(r,0))))+
+   LogLuma(Straight(SourceAt(p+float2(0,-r))))+LogLuma(Straight(SourceAt(p+float2(0,r))))+
+   LogLuma(Straight(SourceAt(p+float2(-r,-r))))+LogLuma(Straight(SourceAt(p+float2(r,r))))+
+   LogLuma(Straight(SourceAt(p+float2(-r,r))))+LogLuma(Straight(SourceAt(p+float2(r,-r))));
+  delta+=texture_amount*0.9*(lum-ring/8.0);
+ }
+ float4 base=DetailBase(p);
+ if(clarity_amount!=0.0){float m=saturate((lum+8.0)/9.0);float mid=saturate(1.0-(2.0*m-1.0)*(2.0*m-1.0));delta+=clarity_amount*0.7*(lum-base.x)*mid;}
+ c*=exp2(clamp(delta,-1.5,1.5));
+ if(dehaze_amount>0.0){float own=min(c.r,min(c.g,c.b));float veil=dehaze_amount*min(0.9*saturate(base.y)+0.03,0.5*max(own,0.0));float3 clipped=min(c,1.0);c=(clipped-veil)/(1.0-veil)+(c-clipped);}
+ else if(dehaze_amount<0.0){float t=1.0+0.3*dehaze_amount;c=c*t+0.2*(1.0-t);}
+ return float4(max(c,0.0)*original.a,original.a);
+}
+float4 PSDetailHalfStore(VertData v) : TARGET {
+ float4 c=PSDetail(v);
+ float3 rgb=max(c.rgb,0.0);
+ float3 scale=exp2(10.0-floor(log2(max(rgb,0.00006103515625))));
+ c.rgb=floor(rgb*scale)/scale;
+ return c;
+}
+technique Draw { pass { vertex_shader=VSDefault(v); pixel_shader=PSGrade(v); } }
+technique Copy { pass { vertex_shader=VSDefault(v); pixel_shader=PSCopy(v); } }
+technique Reduce { pass { vertex_shader=VSDefault(v); pixel_shader=PSReduce(v); } }
+technique Blur { pass { vertex_shader=VSDefault(v); pixel_shader=PSBlur(v); } }
+technique Detail { pass { vertex_shader=VSDefault(v); pixel_shader=PSDetail(v); } }
+technique DetailHalfStore { pass { vertex_shader=VSDefault(v); pixel_shader=PSDetailHalfStore(v); } }
